@@ -10,6 +10,12 @@
 const SUPABASE_URL = "https://rmiltpuqhbayqidvepnx.supabase.co"; // e.g. https://xxxx.supabase.co
 const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJtaWx0cHVxaGJheXFpZHZlcG54Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3OTA3NzYxMDYsImV4cCI6MjEwNjM1MjEwNn0.L7Vi0pIDV2CGHPzt1NJAt5ldc7yjtqU9jh-SQn8L0kw";
 
+/* Speed option (test first!): when true the key travels in the URL (?apikey=...) instead of
+   custom headers, which makes each request a "simple" request — the browser skips the extra
+   CORS "permission" round-trip. Turn it on ONLY after this opens in a browser tab and shows JSON:
+   <your Supabase URL>/rest/v1/stories?select=id&apikey=<your anon key> */
+const SUPABASE_QUERY_AUTH = false;
+
 /* Each entry: config key to read, icon key, label, and how to build the href.
    Used only for a slide whose type is "contact". */
 const CONTACT_ICON_MAP = [
@@ -43,42 +49,64 @@ function escapeHTML(str) {
 }
 
 /* ==========================================================================
-   Photo "look" — display mode, scale, positions, smart caption.
+   Photo "look" — display mode, size (zoom), position, smart caption, colours.
    ⚠ This block is IDENTICAL in script.js (public site) and story-builder.html
    (live preview). If you change one, change the other.
    Everything is stored as percentages / directions (never pixels), so it fits
    any phone shape. "Is the caption outside the photo?" is MEASURED on the real
    screen, not assumed from a fixed canvas size.
+   Old saved looks (scale / imgPos / capPos / "white"|"black") are converted here.
    ========================================================================== */
-const LOOK_DEFAULT = { mode: "cover", scale: 100, imgPos: "center", capPos: "bottom", shadow: 4, textColor: "white", shadowColor: "black" };
+const LOOK_DEFAULT = { mode: "cover", size: 100, posX: 50, posY: 50, capY: 100, capFree: false, shadow: 4, textColor: "#ffffff", shadowColor: "#000000", autoContrast: true };
+const LOOK_POS_WORDS = { top: 0, center: 50, bottom: 100 };       // what old saved looks used
+
+function lookHex(v, fallback) {
+  if (v === "white") return "#ffffff";
+  if (v === "black") return "#000000";
+  const m = /^#?([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(v == null ? "" : v).trim());
+  if (!m) return fallback;
+  let h = m[1].toLowerCase();
+  if (h.length === 3) h = h.split("").map(c => c + c).join("");
+  return "#" + h;
+}
+function lookClamp(v, lo, hi, dflt) {
+  const n = (v == null || v === "") ? NaN : Number(v);
+  return Math.min(hi, Math.max(lo, Number.isFinite(n) ? n : dflt));
+}
 
 function normalizeLook(raw) {
-  const l = { ...LOOK_DEFAULT, ...(raw || {}) };
-  if (!["cover", "blur", "solid"].includes(l.mode)) l.mode = "cover";
-  const sc = Number(l.scale);
-  l.scale = Math.min(100, Math.max(60, Number.isFinite(sc) ? sc : 100));
-  if (!["top", "center", "bottom"].includes(l.imgPos)) l.imgPos = "center";
-  if (!["top", "center", "bottom"].includes(l.capPos)) l.capPos = "bottom";
-  const sh = Number(l.shadow);
-  l.shadow = Math.min(10, Math.max(0, Number.isFinite(sh) ? sh : 4));
-  l.textColor = l.textColor === "black" ? "black" : "white";
-  l.shadowColor = l.shadowColor === "white" ? "white" : "black";
+  const r = raw || {};
+  const l = { ...LOOK_DEFAULT };
+  l.mode = ["cover", "blur", "solid"].includes(r.mode) ? r.mode : "cover";
+  l.size = lookClamp(r.size != null ? r.size : r.scale, 60, 200, 100);
+  if (l.mode === "cover") l.size = Math.max(100, l.size);          // cover always fills the screen
+  l.posX = lookClamp(r.posX, 0, 100, 50);
+  l.posY = lookClamp(r.posY != null ? r.posY : LOOK_POS_WORDS[r.imgPos], 0, 100, 50);
+  l.capY = lookClamp(r.capY != null ? r.capY : LOOK_POS_WORDS[r.capPos], 0, 100, 100);
+  l.capFree = r.capFree === true || (r.capY == null && r.capFree == null && r.capPos === "center");   // old "centre" = centred on the WHOLE screen
+  l.shadow = lookClamp(r.shadow, 0, 10, 4);
+  l.textColor = lookHex(r.textColor, "#ffffff");
+  l.shadowColor = lookHex(r.shadowColor, "#000000");
+  l.autoContrast = r.autoContrast !== false;
   return l;
 }
 
-/* Where the photo is actually drawn inside a frame of W×H (px), for a photo of
-   natural size nw×nh. Cover = whole frame. Blur/Solid = "contain" inside a box
-   that is scale% of the frame, anchored top / center / bottom. */
+/* Where the photo is actually drawn inside a frame of W×H (px), for a photo of natural size
+   nw×nh. Cover = fill the frame, then zoom by size%. Blur/Solid = "contain" inside a box that
+   is size% of the frame (size < 100 shrinks, size > 100 zooms in). posX/posY (0..100) say which
+   part of the leftover space / overflow is kept: 0 = left/top edge flush, 100 = right/bottom. */
 function computeImageRect(W, H, nw, nh, look) {
-  if (look.mode === "cover" || !nw || !nh) return { x: 0, y: 0, w: W, h: H };
-  const s = look.scale / 100;
-  const bw = W * s, bh = H * s;
-  const r = nw / nh;
+  if (!nw || !nh) return { x: 0, y: 0, w: W, h: H };
+  const z = look.size / 100;
   let w, h;
-  if (bw / bh > r) { h = bh; w = h * r; } else { w = bw; h = w / r; }
-  const x = (W - w) / 2;
-  const y = look.imgPos === "top" ? 0 : look.imgPos === "bottom" ? H - h : (H - h) / 2;
-  return { x, y, w, h };
+  if (look.mode === "cover") {
+    const c = Math.max(W / nw, H / nh);
+    w = nw * c * z; h = nh * c * z;
+  } else {
+    const bw = W * z, bh = H * z, r = nw / nh;
+    if (bw / bh > r) { h = bh; w = h * r; } else { w = bw; h = w / r; }
+  }
+  return { x: (W - w) * look.posX / 100, y: (H - h) * look.posY / 100, w, h };
 }
 
 /* Share (0..1) of rectangle a that lies inside rectangle b. */
@@ -91,14 +119,14 @@ function overlapFraction(a, b) {
 function lookTextShadow(look) {
   const b = look.shadow;
   if (!b) return "none";
-  const c = look.shadowColor === "white" ? "#fff" : "#000";
+  const c = look.shadowColor;
   return `0 0 ${b}px ${c}, 0 0 ${b * 2}px ${c}, 0 1px ${Math.max(1, b / 2)}px ${c}`;
 }
 
 /* Smart caption: measure the real caption box against the real photo rectangle.
-   If the caption sits (mostly) outside the photo, add .cap-outside — CSS then
-   forces white text + black shadow (Solution A) and a semi-transparent pill
-   (Solution B). Returns true when the caption is outside. */
+   Caption mostly outside the photo -> returns true. If "Auto" is on, .cap-outside is added and
+   CSS forces white text + black shadow (Solution A) and a semi-transparent pill (Solution B).
+   If "Auto" is off, the person's own colours are kept. */
 function layoutLookSlide(el, look) {
   const img = el.querySelector(".look-img");
   const cap = el.querySelector(".look-caption");
@@ -109,7 +137,7 @@ function layoutLookSlide(el, look) {
   const cr = cap.getBoundingClientRect();
   const capRect = { x: cr.left - fr.left, y: cr.top - fr.top, w: cr.width, h: cr.height };
   const outside = look.mode !== "cover" && overlapFraction(capRect, imgRect) < 0.5;
-  cap.classList.toggle("cap-outside", outside);
+  cap.classList.toggle("cap-outside", outside && look.autoContrast);
   return outside;
 }
 
@@ -121,21 +149,29 @@ function renderLookSlide(el, slide, onLayout) {
   if (slide.actor_name) metaBits.push(`👤 ${escapeHTML(slide.actor_name)}`);
   if (slide.image_source) metaBits.push(`📷 ${escapeHTML(slide.image_source)}`);
 
+  // size < 100 (Blur/Solid): shrink the photo's box. size > 100: keep the box, zoom into the photo.
+  const z = look.size / 100;
+  const boxScale = look.mode !== "cover" && z < 1 ? z : 1;
+  const zoom = Math.max(1, z);
+  const vars = `--s:${boxScale};--z:${zoom};--px:${look.posX / 100};--py:${look.posY / 100}`;
+
   el.classList.add("look-slide");
   el.dataset.lookmode = look.mode;
   el.innerHTML = `
     <div class="look-bg">${look.mode === "blur" ? `<img src="${src}" alt="" loading="lazy">` : ""}</div>
-    <div class="look-fg ip-${look.imgPos}" style="--s:${look.scale / 100}">
+    <div class="look-fg" style="${vars}">
       <img class="look-img" src="${src}" alt="${alt}" loading="lazy">
     </div>
-    ${(slide.caption || metaBits.length) ? `<div class="look-caption cp-${look.capPos}">
-      ${slide.caption ? `<span class="cap-text">${escapeHTML(slide.caption)}</span>` : ""}
-      ${metaBits.length ? `<span class="cap-meta">${metaBits.join(" &nbsp;·&nbsp; ")}</span>` : ""}
+    ${(slide.caption || metaBits.length) ? `<div class="look-capzone${look.capFree ? " free" : ""}">
+      <div class="look-caption" style="--cy:${look.capY / 100}">
+        ${slide.caption ? `<span class="cap-text">${escapeHTML(slide.caption)}</span>` : ""}
+        ${metaBits.length ? `<span class="cap-meta">${metaBits.join(" &nbsp;·&nbsp; ")}</span>` : ""}
+      </div>
     </div>` : ""}`;
 
   const cap = el.querySelector(".look-caption");
   if (cap) {
-    cap.style.color = look.textColor === "black" ? "#000" : "#fff";
+    cap.style.color = look.textColor;
     cap.style.textShadow = lookTextShadow(look);
   }
 
@@ -151,13 +187,14 @@ function renderLookSlide(el, slide, onLayout) {
    Supabase REST helper — plain fetch, no SDK needed for simple reads.
    -------------------------------------------------------------------------- */
 async function supaSelect(table, query = "") {
-  const url = `${SUPABASE_URL}/rest/v1/${table}?${query}`;
-  const res = await fetch(url, {
-    headers: {
-      apikey: SUPABASE_ANON_KEY,
-      Authorization: `Bearer ${SUPABASE_ANON_KEY}`,
-    },
-  });
+  let url = `${SUPABASE_URL}/rest/v1/${table}?${query}`;
+  const opts = {};
+  if (SUPABASE_QUERY_AUTH) {
+    url += `&apikey=${encodeURIComponent(SUPABASE_ANON_KEY)}`;          // no custom headers -> no preflight
+  } else {
+    opts.headers = { apikey: SUPABASE_ANON_KEY, Authorization: `Bearer ${SUPABASE_ANON_KEY}` };
+  }
+  const res = await fetch(url, opts);
   if (!res.ok) throw new Error(`Supabase fetch failed for "${table}": HTTP ${res.status}`);
   return res.json();
 }
@@ -251,6 +288,14 @@ function wireViewportBehavior(container, slideEls) {
   const dots = document.querySelectorAll(".dot");
   const state = { currentIndex: 0 };
 
+  // Photos of the next two slides start downloading as soon as a slide becomes current,
+  // so scrolling on never waits for the network.
+  const warmNext = (index) => {
+    for (let j = index + 1; j <= index + 2 && j < slideEls.length; j++) {
+      slideEls[j].querySelectorAll('img[loading="lazy"]').forEach(img => { img.loading = "eager"; });
+    }
+  };
+
   const observer = new IntersectionObserver(
     (entries) => {
       entries.forEach((entry) => {
@@ -259,6 +304,7 @@ function wireViewportBehavior(container, slideEls) {
 
         if (entry.isIntersecting && entry.intersectionRatio > 0.6) {
           state.currentIndex = index;
+          warmNext(index);
           if (dots[index]) {
             dots.forEach(d => d.classList.remove("is-active"));
             dots[index].classList.add("is-active");
@@ -276,6 +322,7 @@ function wireViewportBehavior(container, slideEls) {
   );
 
   slideEls.forEach(el => observer.observe(el));
+  state.observer = observer;
   return state;
 }
 
@@ -298,7 +345,7 @@ function startAutoScroll(container, slideEls, viewportState) {
   container.addEventListener("wheel", pauseAutoScroll, { passive: true });
   container.addEventListener("touchmove", pauseAutoScroll, { passive: true });
 
-  setInterval(() => {
+  const timerId = setInterval(() => {
     if (Date.now() < pausedUntil) return;
 
     const currentEl = slideEls[viewportState.currentIndex];
@@ -314,6 +361,12 @@ function startAutoScroll(container, slideEls, viewportState) {
     const nextIndex = (viewportState.currentIndex + 1) % slideEls.length;
     slideEls[nextIndex].scrollIntoView({ behavior: "smooth" });
   }, INTERVAL_MS);
+
+  return () => {
+    clearInterval(timerId);
+    container.removeEventListener("wheel", pauseAutoScroll);
+    container.removeEventListener("touchmove", pauseAutoScroll);
+  };
 }
 
 /* ==========================================================================
@@ -335,77 +388,153 @@ async function loadLegacyDefault() {
   return { brandName: config.shop_title || "HariOm Sales And Service", slides: slideRows, slideConfig: config };
 }
 
-async function loadStoryById(storyId) {
+/* The raw rows a story is made of. After the story row itself, everything else is independent,
+   so it is requested ALL AT ONCE (it used to be one request after another). */
+async function fetchStoryData(storyId) {
   const storyRows = await supaSelect("stories", `select=*&id=eq.${storyId}`);
   const story = storyRows[0];
   if (!story) throw new Error("Story not found: " + storyId);
-
-  let mediaSlides = [];
   const slideConfigs = story.slide_configs || [];
-  if (slideConfigs.length > 0) {
-    const ids = slideConfigs.map(c => c.id);
-    const uploadRows = await supaSelect("uploads", `select=*&id=in.(${ids.join(",")})`);
-    const byId = {};
-    uploadRows.forEach(u => { byId[u.id] = u; });
-    mediaSlides = slideConfigs
-      .map(c => {
-        const u = byId[c.id];
-        if (!u) return null;
-        const out = c.duration ? { ...u, duration_override: c.duration } : { ...u };
-        if (c.look) out.look = c.look;
-        return out;
-      })
-      .filter(Boolean);
-  }
+  const tIds = story.testimonial_ids || [];
+  const [uploads, entityRows, testimonials] = await Promise.all([
+    slideConfigs.length ? supaSelect("uploads", `select=*&id=in.(${slideConfigs.map(c => c.id).join(",")})`) : [],
+    story.entity_id ? supaSelect("entities", `select=*&id=eq.${story.entity_id}`) : [],
+    tIds.length ? supaSelect("testimonials", `select=*&id=in.(${tIds.join(",")})`) : [],
+  ]);
+  return { story, uploads, entity: entityRows[0] || null, testimonials };
+}
 
-  let entity = null;
-  if (story.entity_id) {
-    const entRows = await supaSelect("entities", `select=*&id=eq.${story.entity_id}`);
-    entity = entRows[0] || null;
-  }
+/* raw rows -> what the page draws (same result whether rows come from the network,
+   the copy embedded in the downloaded story file, or the visitor's saved copy) */
+function assembleStory(raw) {
+  const { story, uploads, entity, testimonials } = raw;
+  const byId = {};
+  uploads.forEach(u => { byId[u.id] = u; });
 
-  let testimonialSlides = [];
-  if (story.testimonial_ids && story.testimonial_ids.length > 0) {
-    const tRows = await supaSelect("testimonials", `select=*&id=in.(${story.testimonial_ids.join(",")})`);
-    testimonialSlides = tRows.map(t => ({ type: "testimonial", text: t.text, customer_name: t.customer_name, photo_url: t.photo_url }));
-  }
+  const mediaSlides = (story.slide_configs || [])
+    .map(c => {
+      const u = byId[c.id];
+      if (!u) return null;
+      const out = c.duration ? { ...u, duration_override: c.duration } : { ...u };
+      if (c.look) out.look = c.look;
+      return out;
+    })
+    .filter(Boolean);
 
+  const testimonialSlides = testimonials.map(t => ({ type: "testimonial", text: t.text, customer_name: t.customer_name, photo_url: t.photo_url }));
   const slides = [...mediaSlides, ...testimonialSlides];
   if (story.include_social && entity) slides.push({ type: "contact" });
 
-  return {
-    brandName: (entity && entity.name) || story.title || "Story",
-    slides,
-    slideConfig: entity || {},
+  return { brandName: (entity && entity.name) || story.title || "Story", slides, slideConfig: entity || {} };
+}
+
+async function loadStoryById(storyId) {
+  return assembleStory(await fetchStoryData(storyId));
+}
+
+/* ==========================================================================
+   Fast start. A downloaded story file carries its own copy of the story
+   (window.STORY_SNAPSHOT), so the first screen needs NO Supabase request at all.
+   A background refresh then checks for newer content:
+     - visitor hasn't touched anything and is still on slide 1 -> swap silently
+     - otherwise -> keep it for the next visit (localStorage), never change the screen under them
+   ========================================================================== */
+const CACHE_KEY = id => "story_cache_" + id;
+let userTouched = false;
+["touchstart", "wheel", "pointerdown", "keydown"].forEach(ev =>
+  window.addEventListener(ev, () => { userTouched = true; }, { once: true, passive: true, capture: true }));
+
+function readCache(storyId) {
+  try {
+    const c = JSON.parse(localStorage.getItem(CACHE_KEY(storyId)) || "null");
+    return c && c.story && Array.isArray(c.uploads) ? c : null;
+  } catch (e) { return null; }
+}
+function writeCache(storyId, raw) {
+  try { localStorage.setItem(CACHE_KEY(storyId), JSON.stringify({ ...raw, _at: Date.now() })); } catch (e) { /* storage full / private mode */ }
+}
+
+function pickStartData(storyId) {
+  const snap = window.STORY_SNAPSHOT && window.STORY_SNAPSHOT.story && String(window.STORY_SNAPSHOT.story.id) === String(storyId)
+    ? window.STORY_SNAPSHOT : null;
+  const cached = readCache(storyId);
+  if (snap && cached) return (cached._at || 0) > (snap._at || 0) ? cached : snap;   // whichever is newer
+  return snap || cached;
+}
+
+async function revalidateStory(storyId, shown) {
+  try {
+    const fresh = await fetchStoryData(storyId);
+    const changed = JSON.stringify(assembleStory(fresh)) !== JSON.stringify(assembleStory(shown));
+    writeCache(storyId, fresh);
+    if (changed && !userTouched && runtime && runtime.viewportState.currentIndex === 0) renderStory(assembleStory(fresh));
+  } catch (e) { /* offline or a Supabase hiccup — keep what is on screen */ }
+}
+
+/* ==========================================================================
+   Render (can run again for a silent content swap, so it cleans up after itself)
+   ========================================================================== */
+let runtime = null;
+
+function renderStory(data) {
+  const scrollEl = document.getElementById("storyScroll");
+  if (runtime) runtime.stop();
+
+  document.getElementById("brandName").textContent = data.brandName;
+  scrollEl.innerHTML = "";
+  const slideEls = data.slides.map(slide => {
+    const el = buildSlideEl(slide, data.slideConfig);
+    scrollEl.appendChild(el);
+    return el;
+  });
+
+  if (slideEls.length === 0) {
+    scrollEl.innerHTML = `<div class="loading">આ સ્ટોરીમાં કોઈ સ્લાઈડ નથી.</div>`;
+    runtime = null;
+    return;
+  }
+
+  // the photo on screen first must not wait in the lazy-loading queue
+  slideEls[0].querySelectorAll("img").forEach(img => { img.loading = "eager"; img.fetchPriority = "high"; });
+
+  renderDots(slideEls.length);
+  const viewportState = wireViewportBehavior(scrollEl, slideEls);
+  const stopAuto = startAutoScroll(scrollEl, slideEls, viewportState);
+  runtime = {
+    viewportState,
+    stop() {
+      stopAuto();
+      viewportState.observer.disconnect();
+      slideEls.forEach(el => el._lookRO && el._lookRO.disconnect());
+    },
   };
 }
 
 /* ==========================================================================
-   Init
+   Two loading modes:
+   - Legacy/default: the original single always-on-site_config site (no
+     story id anywhere) — unchanged behavior, for backward compatibility.
+   - Story mode: a specific saved story (built in Story Builder), picked via
+     window.FIXED_STORY_ID (baked into an exported per-story file) or a
+     ?story=<id> URL parameter (for quick live links straight from Supabase).
    ========================================================================== */
 async function init() {
   const scrollEl = document.getElementById("storyScroll");
   try {
     const storyId = window.FIXED_STORY_ID || new URLSearchParams(location.search).get("story");
-    const data = storyId ? await loadStoryById(storyId) : await loadLegacyDefault();
-
-    document.getElementById("brandName").textContent = data.brandName;
-
-    scrollEl.innerHTML = "";
-    const slideEls = data.slides.map(slide => {
-      const el = buildSlideEl(slide, data.slideConfig);
-      scrollEl.appendChild(el);
-      return el;
-    });
-
-    if (slideEls.length === 0) {
-      scrollEl.innerHTML = `<div class="loading">આ સ્ટોરીમાં કોઈ સ્લાઈડ નથી.</div>`;
+    if (!storyId) {
+      renderStory(await loadLegacyDefault());
       return;
     }
-
-    renderDots(slideEls.length);
-    const viewportState = wireViewportBehavior(scrollEl, slideEls);
-    startAutoScroll(scrollEl, slideEls, viewportState);
+    const start = pickStartData(storyId);
+    if (start) {
+      renderStory(assembleStory(start));          // instant: no network needed
+      revalidateStory(storyId, start);            // quietly check for newer content
+    } else {
+      const raw = await fetchStoryData(storyId);
+      writeCache(storyId, raw);
+      renderStory(assembleStory(raw));
+    }
   } catch (err) {
     console.error(err);
     scrollEl.innerHTML = `<div class="loading">લોડ કરવામાં તકલીફ — ઈન્ટરનેટ ચેક કરો અથવા ફરી પ્રયત્ન કરો</div>`;
