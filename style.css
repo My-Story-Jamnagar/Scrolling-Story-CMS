@@ -257,8 +257,9 @@ img, video { max-width: 100%; display: block; }
 
 
 /* ==========================================================================
-   Photo "look" slides (display mode / scale / positions / smart caption)
+   Photo "look" slides (display mode / size / position / smart caption)
    Layout is relative to the real screen, so it adapts to any phone shape.
+   --s box scale (<=1)   --z zoom (>=1)   --px/--py position 0..1   --cy caption height 0..1
    ========================================================================== */
 
 .look-slide { background: #000; }
@@ -270,34 +271,41 @@ img, video { max-width: 100%; display: block; }
   transform: scale(1.2);               /* hides the soft blurred edges */
 }
 
-.look-fg { position: absolute; left: 50%; width: calc(var(--s, 1) * 100%); height: calc(var(--s, 1) * 100%); transform: translateX(-50%); }
-.look-fg.ip-top    { top: 0; }
-.look-fg.ip-bottom { bottom: 0; }
-.look-fg.ip-center { top: 50%; transform: translate(-50%, -50%); }
+/* the photo's box: shrunk (Blur/Solid, size < 100) and placed by posX / posY */
+.look-fg {
+  position: absolute; overflow: hidden;
+  width: calc(var(--s, 1) * 100%); height: calc(var(--s, 1) * 100%);
+  left: calc((1 - var(--s, 1)) * var(--px, 0.5) * 100%);
+  top: calc((1 - var(--s, 1)) * var(--py, 0.5) * 100%);
+}
+.look-img {
+  display: block; width: 100%; height: 100%;
+  object-fit: contain;                                              /* Blur / Solid: whole photo */
+  object-position: calc(var(--px, 0.5) * 100%) calc(var(--py, 0.5) * 100%);
+  transform: scale(var(--z, 1));                                    /* zoom in, around the chosen point */
+  transform-origin: calc(var(--px, 0.5) * 100%) calc(var(--py, 0.5) * 100%);
+}
+.look-slide[data-lookmode="cover"] .look-img { object-fit: cover; }  /* Cover: fills the screen */
 
-.look-img { width: 100%; height: 100%; display: block; object-fit: contain; }
-.look-fg.ip-top    .look-img { object-position: center top; }
-.look-fg.ip-bottom .look-img { object-position: center bottom; }
-.look-fg.ip-center .look-img { object-position: center center; }
-
-/* Cover: photo fills the whole screen (scale / position don't apply) */
-.look-slide[data-lookmode="cover"] .look-fg { left: 0; top: 0; bottom: auto; width: 100%; height: 100%; transform: none; }
-.look-slide[data-lookmode="cover"] .look-img { object-fit: cover; object-position: center; }
-
+/* Caption travels inside a zone: clear of the brand bar and of OS / browser bars (or the whole screen when "free") */
+.look-capzone {
+  position: absolute; left: 0; right: 0; z-index: 3; pointer-events: none;
+  top: calc(var(--safe-t, 0px) + 64px);
+  bottom: calc(var(--safe-b, 0px) + 7%);
+}
+.look-capzone.free { top: 0; bottom: 0; }
 .look-caption {
-  position: absolute; left: 50%; transform: translateX(-50%);
+  position: absolute; left: 50%;
+  top: calc(var(--cy, 1) * 100%);
+  transform: translate(-50%, calc(var(--cy, 1) * -100%));          /* 0 = top edge flush, 1 = bottom edge flush */
   width: max-content; max-width: 86%;
   text-align: center; font-weight: 600; line-height: 1.4;
   font-size: clamp(0.95rem, 4vw, 1.15rem);
-  z-index: 3; pointer-events: none;
 }
-.look-caption.cp-top    { top: calc(var(--safe-t, 0px) + 64px); }   /* clear of the brand bar */
-.look-caption.cp-center { top: 50%; transform: translate(-50%, -50%); }
-.look-caption.cp-bottom { bottom: calc(var(--safe-b, 0px) + 7%); }  /* clear of OS / browser bars */
 .look-caption .cap-text { display: block; }
 .look-caption .cap-meta { display: block; margin-top: 4px; font-size: 0.78rem; font-weight: 500; opacity: 0.9; }
 
-/* Smart caption — caption sits outside the photo, over black / blurred area */
+/* Smart caption — caption sits outside the photo, over black / blurred area (when "Auto" is on) */
 .look-caption.cap-outside {
   color: #fff !important;                                  /* Solution A: auto-contrast */
   text-shadow: 0 0 6px #000, 0 1px 3px #000 !important;
